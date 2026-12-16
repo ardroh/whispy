@@ -16,7 +16,7 @@ mod tray;
 
 use app::{AppState, UserEvent};
 use history_window::HistoryWindow;
-use hotkey::HotkeyHandler;
+use hotkey::{pause_hotkey_label, record_hotkey_label, HotkeyAction, HotkeyHandler};
 use preferences::PreferencesWindow;
 use std::time::{Duration, Instant};
 use tao::event::{Event, StartCause, WindowEvent};
@@ -64,8 +64,8 @@ fn main() {
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
 
-    let mut state =
-        AppState::new(event_loop.create_proxy()).expect("Failed to initialize app state");
+    let event_proxy = event_loop.create_proxy();
+    let mut state = AppState::new(event_proxy.clone()).expect("Failed to initialize app state");
 
     permissions::ensure_prompted_on_first_launch();
 
@@ -85,7 +85,7 @@ fn main() {
                 tracing::info!("Whispy ready");
                 // Create overlay at startup (hidden) so showing it later
                 // never steals focus from the active app
-                overlay = Some(overlay::OverlayWindow::new(event_loop));
+                overlay = Some(overlay::OverlayWindow::new(event_loop, event_proxy.clone()));
             }
 
             Event::WindowEvent {
@@ -110,21 +110,35 @@ fn main() {
                 }
             }
 
-            Event::UserEvent(UserEvent::TranscriptionComplete(result)) => {
-                state.handle_transcription(&tray, result);
-            }
+            Event::UserEvent(user_event) => match user_event {
+                UserEvent::TranscriptionComplete(result) => {
+                    state.handle_transcription(&tray, result);
+                }
+                UserEvent::OverlayTogglePause => {
+                    state.toggle_pause(&tray);
+                    sync_overlay_phase(&mut overlay, &state);
+                }
+                UserEvent::OverlayFinish => {
+                    state.toggle_recording(&tray);
+                    sync_overlay_phase(&mut overlay, &state);
+                }
+            },
 
             // Run once per event-loop tick, including when a global hotkey wakes the loop
             // (`WaitCancelled`). Hotkeys were previously only handled on `ResumeTimeReached`,
             // which could delay stop/start by a full timer interval or more.
             Event::MainEventsCleared => {
-                if hotkey_handler.poll_hotkey_pressed() {
-                    if state.phase == app::Phase::Recording {
-                        if let Some(ref ov) = overlay {
-                            ov.set_processing();
+                if let Some(action) = hotkey_handler.poll_action() {
+                    match action {
+                        HotkeyAction::ToggleRecording => {
+                            state.toggle_recording(&tray);
+                            sync_overlay_phase(&mut overlay, &state);
+                        }
+                        HotkeyAction::TogglePause => {
+                            state.toggle_pause(&tray);
+                            sync_overlay_phase(&mut overlay, &state);
                         }
                     }
-                    state.toggle_recording(&tray);
                 }
 
                 if let Some(menu_id) = tray.check_menu_event() {
@@ -142,6 +156,12 @@ fn main() {
                         open_log_file();
                     } else if menu_id == tray.perms_id {
                         permissions::check_permissions_interactive();
+                    } else if menu_id == tray.pause_id {
+                        state.toggle_pause(&tray);
+                        sync_overlay_phase(&mut overlay, &state);
+                    } else if menu_id == tray.finish_id {
+                        state.toggle_recording(&tray);
+                        sync_overlay_phase(&mut overlay, &state);
                     }
                 }
 
@@ -150,6 +170,9 @@ fn main() {
                         app::Phase::Recording => {
                             ov.show();
                             ov.update_levels(&state.audio_levels(20));
+                        }
+                        app::Phase::Paused => {
+                            ov.show();
                         }
                         app::Phase::Transcribing => {}
                         app::Phase::Idle => {
@@ -162,6 +185,31 @@ fn main() {
             _ => {}
         }
     });
+}
+
+fn sync_overlay_phase(overlay: &mut Option<overlay::OverlayWindow>, state: &AppState) {
+    let Some(ov) = overlay.as_mut() else {
+        return;
+    };
+
+    match state.phase {
+        app::Phase::Recording => {
+            ov.show();
+            ov.set_recording();
+        }
+        app::Phase::Paused => {
+            ov.show();
+            ov.set_paused(
+                pause_hotkey_label(),
+                record_hotkey_label(&state.config.hotkey),
+            );
+        }
+        app::Phase::Transcribing => {
+            ov.show();
+            ov.set_processing();
+        }
+        app::Phase::Idle => ov.hide(),
+    }
 }
 
 fn open_log_file() {
